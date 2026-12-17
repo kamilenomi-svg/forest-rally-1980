@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>1980 Forest Rally</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #0d1016;
+      color: #e8edf2;
+      font-family: "Courier New", Courier, monospace;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      gap: 10px;
+      padding: 12px;
+      overflow: hidden;
+    }
+    canvas {
+      width: min(960px, 96vw);
+      aspect-ratio: 400 / 240;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      border: 3px solid #2f3848;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+      background: #7db2d4;
+    }
+    .bar {
+      width: min(960px, 96vw);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 13px;
+      color: #a9b4c6;
+      gap: 8px;
+    }
+    .bar span strong { color: #f5d241; }
+  </style>
+</head>
+<body>
+  <canvas id="game" width="400" height="240"></canvas>
+  <div class="bar">
+    <div><strong>WASD</strong> Drive / Walk &nbsp;|&nbsp; <strong>SHIFT</strong> Turbo &nbsp;|&nbsp; <strong>E</strong> Exit / Enter Car &nbsp;|&nbsp; <strong>V</strong> Camera</div>
+    <div id="status">COCKPIT VIEW</div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d");
+    const statusEl = document.getElementById("status");
+
+    const W = 400;
+    const H = 240;
+    const HALF_WORLD = 140;
+
+    // Input state
+    const keys = new Set();
+    window.addEventListener("keydown", (e) => {
+      const k = e.key.toLowerCase();
+      if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(k)) {
+        e.preventDefault();
+      }
+      if (k === "e" && !keys.has("e")) toggleExitCar();
+      if (k === "v" && !keys.has("v")) {
+        cockpitView = !cockpitView;
+      }
+      keys.add(k);
+    });
+    window.addEventListener("keyup", (e) => keys.delete(e.key.toLowerCase()));
+
+    // Seeded pseudo-random for consistent 1980 forest
+    let seed = 1980;
+    function rand() {
+      seed = (seed * 16807) % 2147483647;
+      return (seed - 1) / 2147483646;
+    }
+
+    const foliagePalette = ["#185c2a", "#226e30", "#307c34", "#144c26"];
+    const trunkPalette = ["#5c3a21", "#6c4628", "#4e301c"];
+    const trees = [];
+
+    for (let i = 0; i < 160; i++) {
+      const x = (rand() * 2 - 1) * (HALF_WORLD - 8);
+      const z = (rand() * 2 - 1) * (HALF_WORLD - 8);
+      if (Math.hypot(x, z) < 12) continue;
+      trees.push({
+        x,
+        z,
+        trunkR: 0.4 + rand() * 0.25,
+        trunkH: 2.5 + rand() * 2.0,
+        foliageR: 1.8 + rand() * 1.1,
+        foliageH: 4.5 + rand() * 2.4,
+        trunkColor: trunkPalette[Math.floor(rand() * trunkPalette.length)],
+        foliageColor: foliagePalette[Math.floor(rand() * foliagePalette.length)]
+      });
+    }
+
+    const car = {
+      x: 0,
+      z: 0,
+      yaw: 0, // 0 looks along -Z
+      speed: 0,
+      steerAngle: 0,
+      turboFuel: 100,
+      turboActive: false,
+      driverInside: true
+    };
+
+    const player = {
+      x: 0,
+      z: 3,
+      yaw: 0,
+      speed: 6.5
+    };
+
+    let cockpitView = true;
+
+    function wrapAngle(a) {
+      while (a > Math.PI) a -= Math.PI * 2;
+      while (a < -Math.PI) a += Math.PI * 2;
+      return a;
+    }
+
+    function toggleExitCar() {
+      if (car.driverInside) {
+        player.x = car.x - Math.cos(car.yaw) * 2.0;
+        player.z = car.z + Math.sin(car.yaw) * 2.0;
+        player.yaw = car.yaw;
+        car.driverInside = false;
+        car.turboActive = false;
+      } else {
+        const dist = Math.hypot(player.x - car.x, player.z - car.z);
+        if (dist < 4.2) {
+          car.driverInside = true;
+        }
+      }
+    }
+
+    function resolveCollisions(entity, radius, isCar) {
+      for (const t of trees) {
+        const dx = entity.x - t.x;
+        const dz = entity.z - t.z;
+        const dist = Math.hypot(dx, dz);
+        const minDist = t.trunkR + radius;
+        if (dist < minDist && dist > 0.0001) {
+          const push = minDist - dist;
+          entity.x += (dx / dist) * push;
+          entity.z += (dz / dist) * push;
+          if (isCar) entity.speed *= 0.45;
+        }
+      }
+      entity.x = Math.max(-HALF_WORLD + 2, Math.min(HALF_WORLD - 2, entity.x));
+      entity.z = Math.max(-HALF_WORLD + 2, Math.min(HALF_WORLD - 2, entity.z));
+    }
+
+    function project(wx, wy, wz, cam) {
+      const dx = wx - cam.x;
+      const dy = wy - cam.y;
+      const dz = wz - cam.z;
+
+      const sinY = Math.sin(cam.yaw);
+      const cosY = Math.cos(cam.yaw);
+
+      // Camera forward is (-sinY, 0, -cosY), right is (cosY, 0, -sinY)
+      const rx = dx * cosY - dz * sinY;
+      const rz = -dx * sinY - dz * cosY;
+
+      if (rz <= 0.35) return null;
+
+      const focal = cam.fov;
+      const sx = W * 0.5 + (rx * focal) / rz;
+      const sy = H * 0.48 - (dy * focal) / rz;
+      return { x: sx, y: sy, z: rz, scale: focal / rz };
+    }
+
+    function drawTree(p, t) {
+      const trunkW = Math.max(2, t.trunkR * 2 * p.scale);
+      const trunkH = Math.max(3, t.trunkH * p.scale);
+      const folR = Math.max(4, t.foliageR * p.scale);
+      const folH = Math.max(8, t.foliageH * p.scale);
+
+      // Trunk
+      ctx.fillStyle = t.trunkColor;
+      ctx.fillRect(p.x - trunkW * 0.5, p.y - trunkH, trunkW, trunkH);
+
+      // Lower cone
+      ctx.fillStyle = t.foliageColor;
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y - trunkH - folH * 0.65);
+      ctx.lineTo(p.x - folR, p.y - trunkH + 2);
+      ctx.lineTo(p.x + folR, p.y - trunkH + 2);
+      ctx.closePath();
+      ctx.fill();
+
+      // Upper cone
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y - trunkH - folH * 1.15);
+      ctx.lineTo(p.x - folR * 0.72, p.y - trunkH - folH * 0.32);
+      ctx.lineTo(p.x + folR * 0.72, p.y - trunkH - folH * 0.32);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    function drawCarExterior(p) {
+      const w = Math.max(10, 2.2 * p.scale);
+      const h = Math.max(6, 0.85 * p.scale);
+      const cabW = w * 0.78;
+      const cabH = h * 0.7;
+
+      // Shadow
+      ctx.fillStyle = "rgba(0,0,0,0.32)";
+      ctx.fillRect(p.x - w * 0.55, p.y - 2, w * 1.1, 4);
+
+      // Wheels
+      ctx.fillStyle = "#1c1c20";
+      ctx.fillRect(p.x - w * 0.52, p.y - h * 0.35, w * 0.16, h * 0.45);
+      ctx.fillRect(p.x + w * 0.36, p.y - h * 0.35, w * 0.16, h * 0.45);
+
+      // Lower body
+      ctx.fillStyle = car.turboActive ? "#ff6e23" : "#d73030";
+      ctx.fillRect(p.x - w * 0.5, p.y - h - h * 0.15, w, h);
+
+      // Cabin
+      ctx.fillStyle = "#2d3a4a";
+      ctx.fillRect(p.x - cabW * 0.5, p.y - h - cabH - h * 0.1, cabW, cabH);
+
+      // Taillights
+      ctx.fillStyle = "#ff3b30";
+      ctx.fillRect(p.x - w * 0.42, p.y - h * 0.7, w * 0.18, h * 0.22);
+      ctx.fillRect(p.x + w * 0.24, p.y - h * 0.7, w * 0.18, h * 0.22);
+    }
+
+    function drawSteeringWheel() {
+      const cx = W * 0.5;
+      const cy = H - 22;
+      const r = 34;
+      const rot = -car.steerAngle * 1.15;
+
+      // Dashboard bar
+      ctx.fillStyle = "#181a20";
+      ctx.fillRect(0, H - 28, W, 28);
+      ctx.strokeStyle = "#5a6270";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(0, H - 28, W, 28);
+
+      // Wheel rim
+      ctx.strokeStyle = car.turboActive ? "#ff9824" : "#d2d7e1";
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // 3 spokes
+      ctx.strokeStyle = "#a5acb9";
+      ctx.lineWidth = 3;
+      for (let i = 0; i < 3; i++) {
+        const a = rot + Math.PI * 0.5 + (i * Math.PI * 2) / 3;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(cx + Math.cos(a) * (r - 2), cy + Math.sin(a) * (r - 2));
+        ctx.stroke();
+      }
+
+      // Hub
+      ctx.fillStyle = "#373c46";
+      ctx.beginPath();
+      ctx.arc(cx, cy, 7, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    function drawGroundGrid(cam) {
+      const horizonY = H * 0.48;
+      // Sky
+      ctx.fillStyle = "#7db2d4";
+      ctx.fillRect(0, 0, W, horizonY);
+      // Distant forest haze strip
+      ctx.fillStyle = "#4d7850";
+      ctx.fillRect(0, horizonY - 4, W, 6);
+      // Ground
+      ctx.fillStyle = "#245828";
+      ctx.fillRect(0, horizonY, W, H - horizonY);
+
+      // 1980s retro horizon lines
+      ctx.strokeStyle = "rgba(76, 138, 66, 0.35)";
+      ctx.lineWidth = 1;
+      const step = 8;
+      const startX = Math.floor((cam.x - 60) / step) * step;
+      const startZ = Math.floor((cam.z - 60) / step) * step;
+      for (let z = startZ; z <= cam.z + 60; z += step) {
+        const p1 = project(cam.x - 50, 0, z, cam);
+        const p2 = project(cam.x + 50, 0, z, cam);
+        if (p1 && p2) {
+          ctx.beginPath();
+          ctx.moveTo(p1.x, p1.y);
+          ctx.lineTo(p2.x, p2.y);
+          ctx.stroke();
+        }
+      }
+      for (let x = startX; x <= cam.x + 60; x += step) {
+        const p1 = project(x, 0, cam.z - 50, cam);
+        const p2 = project(x, 0, cam.z + 50, cam);
+        if (p1 && p2) {
+          ctx.beginPath();
+          ctx.moveTo(p1.x, p1.y);
+          ctx.lineTo(p2.x, p2.y);
+          ctx.stroke();
+        }
+      }
+    }
+
+    let lastTime = performance.now();
+    function loop(now) {
+      const dt = Math.min(0.05, (now - lastTime) / 1000);
+      lastTime = now;
+
+      let cam;
+      if (car.driverInside) {
+        let throttle = 0;
+        if (keys.has("w") || keys.has("arrowup")) throttle += 1;
+        if (keys.has("s") || keys.has("arrowdown")) throttle -= 1;
+
+        let steerInput = 0;
+        if (keys.has("a") || keys.has("arrowleft")) steerInput += 1;
+        if (keys.has("d") || keys.has("arrowright")) steerInput -= 1;
+
+        const steerSpeed = Math.abs(steerInput) > 0.01 ? 6.5 : 8.0;
+        car.steerAngle += (steerInput - car.steerAngle) * Math.min(1, steerSpeed * dt);
+
+        car.turboActive = keys.has("shift") && throttle > 0 && car.turboFuel > 1;
+        if (car.turboActive) {
+          car.turboFuel = Math.max(0, car.turboFuel - 34 * dt);
+        } else {
+          car.turboFuel = Math.min(100, car.turboFuel + 16 * dt);
+        }
+
+        const accel = car.turboActive ? 34 : 18;
+        const maxSpeed = car.turboActive ? 42 : 24;
+
+        if (throttle > 0) car.speed += accel * dt;
+        else if (throttle < 0) car.speed -= (car.speed > 0.5 ? 28 : 12) * dt;
+        else {
+          car.speed *= Math.pow(0.25, dt);
+          if (Math.abs(car.speed) < 0.05) car.speed = 0;
+        }
+        car.speed = Math.max(-10, Math.min(maxSpeed, car.speed));
+
+        const turnFactor = Math.max(-1, Math.min(1, car.speed / 8));
+        if (Math.abs(car.speed) > 0.15) {
+          car.yaw = wrapAngle(car.yaw + car.steerAngle * 2.1 * turnFactor * dt);
+        }
+
+        const fx = -Math.sin(car.yaw);
+        const fz = -Math.cos(car.yaw);
+        car.x += fx * car.speed * dt;
+        car.z += fz * car.speed * dt;
+        resolveCollisions(car, 1.35, true);
+
+        if (cockpitView) {
+          cam = {
+            x: car.x + fx * 0.2,
+            y: 1.5,
+            z: car.z + fz * 0.2,
+            yaw: car.yaw,
+            fov: car.turboActive ? 210 : 245
+          };
+          statusEl.textContent = "COCKPIT VIEW";
+        } else {
+          cam = {
+            x: car.x - fx * 7.5,
+            y: 3.4,
+            z: car.z - fz * 7.5,
+            yaw: car.yaw,
+            fov: 250
+          };
+          statusEl.textContent = "CHASE VIEW";
+        }
+      } else {
+        if (keys.has("a") || keys.has("arrowleft")) player.yaw += 2.6 * dt;
+        if (keys.has("d") || keys.has("arrowright")) player.yaw -= 2.6 * dt;
+        player.yaw = wrapAngle(player.yaw);
+
+        let move = 0;
+        if (keys.has("w") || keys.has("arrowup")) move += 1;
+        if (keys.has("s") || keys.has("arrowdown")) move -= 1;
+
+        const fx = -Math.sin(player.yaw);
+        const fz = -Math.cos(player.yaw);
+        player.x += fx * move * player.speed * dt;
+        player.z += fz * move * player.speed * dt;
+        resolveCollisions(player, 0.5, false);
+
+        cam = {
+          x: player.x - fx * 1.2,
+          y: 1.7,
+          z: player.z - fz * 1.2,
+          yaw: player.yaw,
+          fov: 245
+        };
+        statusEl.textContent = "ON FOOT";
+      }
+
+      drawGroundGrid(cam);
+
+      // Depth-sort trees & car
+      const drawables = [];
+      for (const t of trees) {
+        const p = project(t.x, 0, t.z, cam);
+        if (p && p.z < 110 && p.x > -80 && p.x < W + 80) {
+          drawables.push({ z: p.z, type: "tree", p, t });
+        }
+      }
+      if (!car.driverInside || !cockpitView) {
+        const cp = project(car.x, 0, car.z, cam);
+        if (cp) drawables.push({ z: cp.z, type: "car", p: cp });
+      }
+      drawables.sort((a, b) => b.z - a.z);
+
+      for (const item of drawables) {
+        if (item.type === "tree") drawTree(item.p, item.t);
+        else drawCarExterior(item.p);
+      }
+
+      if (car.driverInside && cockpitView) {
+        drawSteeringWheel();
+      }
+
+      // 1980s HUD
+      const speedKmh = Math.floor(Math.abs(car.speed) * 4.5);
+      ctx.fillStyle = "rgba(16, 20, 28, 0.85)";
+      ctx.fillRect(6, 6, 128, 34);
+      ctx.font = "bold 10px monospace";
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(`SPD ${String(speedKmh).padStart(3, "0")} KM/H`, 12, 19);
+      ctx.fillStyle = car.turboActive ? "#ff9824" : "#66ccff";
+      ctx.fillText(`TURBO ${String(Math.floor(car.turboFuel)).padStart(3, "0")}%`, 12, 33);
+
+      if (!car.driverInside) {
+        const dist = Math.hypot(player.x - car.x, player.z - car.z);
+        ctx.fillStyle = "#f5d241";
+        ctx.fillText(dist < 4.2 ? "PRESS [E] ENTER CAR" : "ON FOOT - WALK TO CAR", 12, H - 10);
+      } else {
+        ctx.fillStyle = "#cfd6e0";
+        ctx.font = "9px monospace";
+        ctx.fillText("WASD:DRIVE  SHIFT:TURBO  E:EXIT  V:CAM", 12, H - 8);
+      }
+
+      requestAnimationFrame(loop);
+    }
+
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
